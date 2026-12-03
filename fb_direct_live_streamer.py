@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""
+RB RAKIB STREAMER
+Camera / Screen / Screen+Camera diye direct Facebook Live e stream korar desktop tool.
+Needs: Python 3.9+ and ffmpeg (EXE build e ffmpeg bundle thake).
+Stream key is YOUR own Facebook stream key - never share it with anyone.
+Shudhu nijer camera / screen / nijer content diye live koro.
+"""
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+RTMP_DEFAULT = "rtmps://live-api-s.facebook.com:443/rtmp"
+
+PRESETS = {
+    "1080p (6000 kbps)": {"scale": "1920:1080", "vbitrate": "6000k", "maxrate": "6000k", "bufsize": "12000k"},
+    "720p (4500 kbps)": {"scale": "1280:720", "vbitrate": "4500k", "maxrate": "4500k", "bufsize": "9000k"},
+    "480p (2500 kbps)": {"scale": "854:480", "vbitrate": "2500k", "maxrate": "2500k", "bufsize": "5000k"},
+}
+
+# GUI radio button er value -> internal mode name
+MODE_CAMERA = "camera"
+MODE_SCREEN = "screen"
+MODE_SCREEN_CAMERA = "screen_camera"
+
+
+def _normalize_mode(mode):
+    m = str(mode or "").strip().lower().replace(" ", "_").replace("-", "_").replace("+", "_")
+    if m in ("camera", "cam", "1", "mode_camera"):
+        return MODE_CAMERA
+    if m in ("screen_camera", "screen__camera", "screen_and_camera", "screen+camera", "both", "3"):
+        return MODE_SCREEN_CAMERA
+    if m in ("screen", "desktop", "2"):
+        return MODE_SCREEN
+    # "Screen + Camera" er moto raw label ele
+    if "camera" in m and "screen" in m:
+        return MODE_SCREEN_CAMERA
+    if "camera" in m:
+        return MODE_CAMERA
+    return MODE_SCREEN
+
+
+def _clean_device(name):
+    return str(name or "").strip()
+
+
+def _has_mic(mic):
+    m = _clean_device(mic)
+    return bool(m) and m.lower() not in ("none", "no mic", "mic nai", "no_mic", "-")
+
+
+def find_ffmpeg():
+    """Bundled ffmpeg (EXE er vitore / pashe) age khuje, na pele system PATH e khuje."""
+    from shutil import which
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates += [os.path.join(meipass, "ffmpeg.exe"), os.path.join(meipass, "ffmpeg")]
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "ffmpeg.exe"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates += [os.path.join(here, "ffmpeg.exe"), os.path.join(here, "ffmpeg")]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return which("ffmpeg") or which("ffmpeg.exe")
+
+
+def parse_devices(ffmpeg_output):
+    """ffmpeg -list_devices er output theke DirectShow video/audio device name parse kore.
+    Line er format hoy emon:
+        [dshow @ 0000]  "Integrated Camera" (video)
+        [dshow @ 0000]  "Microphone (Realtek)" (audio)
+    Return: (video_devices_list, audio_devices_list)
+    """
+    videos, audios = [], []
+    if not ffmpeg_output:
+        return videos, audios
+    for match in re.finditer(r'"([^"]+)"\s*\((video|audio)\)', ffmpeg_output):
+        name, kind = match.group(1).strip(), match.group(2)
+        if not name:
+            continue
+        target = videos if kind == "video" else audios
+        if name not in target:
+            target.append(name)
+    return videos, audios
+
+
+def list_devices():
+    """ffmpeg diye DirectShow device list ney. ffmpeg/device na thakle ( [], [] ) return kore - crash kore na."""
+    ff = find_ffmpeg()
+    if not ff:
+        return [], []
+    try:
+        proc = subprocess.run(
+            [ff, "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        # ffmpeg device list stderr e dey
+        return parse_devices((proc.stderr or "") + "\n" + (proc.stdout or ""))
+    except Exception:
+        return [], []
+
+
+def build_command(mode, camera, mic, rtmp_url, preset_name, fps=30):
+    """Direct live er ffmpeg command banay (pure function - kono side effect nai).
+
+    mode: "camera" / "screen" / "screen_camera" (raw GUI label o cholbe)
+    camera: DirectShow video device name
+    mic: DirectShow audio device name (faka/None hole audio thakbe na)
+    """
+    mode = _normalize_mode(mode)
+    preset = PRESETS.get(preset_name) or PRESETS["720p (4500 kbps)"]
+    w, h = preset["scale"].split(":")
+    try:
+        fps_str = str(max(1, int(float(fps))))
+    except Exception:
+        fps_str = "30"
+    camera = _clean_device(camera) or "Integrated Camera"
+    mic = _clean_device(mic)
+    has_mic = _has_mic(mic)
+
+    scale_pad = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+
+    cmd = [find_ffmpeg() or "ffmpeg"]
+    audio_map = None  # (input_index) - encode er age map hobe
+
+    if mode == MODE_CAMERA:
+        input_arg = f'video="{camera}"'
+        if has_mic:
+            input_arg += f':audio="{mic}"'
+        cmd += ["-f", "dshow", "-i", input_arg]
+        cmd += ["-vf", scale_pad, "-map", "0:v"]
+        if has_mic:
+            cmd += ["-map", "0:a"]
+    elif mode == MODE_SCREEN_CAMERA:
+        # Input 0: screen (gdigrab), Input 1: camera video (dshow), Input 2: mic (dshow, jodi thake)
+        cmd += ["-f", "gdigrab", "-framerate", fps_str, "-i", "desktop"]
+        cmd += ["-f", "dshow", "-i", f'video="{camera}"']
+        if has_mic:
+            cmd += ["-f", "dshow", "-i", f'audio="{mic}"']
+        filter_complex = (
+            f"[1:v]scale=320:-1[cam];"
+            f"[0:v][cam]overlay=W-w-16:H-h-16[tmp];"
+            f"[tmp]{scale_pad}[v]"
+        )
+        cmd += ["-filter_complex", filter_complex, "-map", "[v]"]
+        if has_mic:
+            cmd += ["-map", "2:a"]
+    else:  # MODE_SCREEN
+        cmd += ["-f", "gdigrab", "-framerate", fps_str, "-i", "desktop"]
+        if has_mic:
+            cmd += ["-f", "dshow", "-i", f'audio="{mic}"']
+        cmd += ["-vf", scale_pad, "-map", "0:v"]
+        if has_mic:
+            cmd += ["-map", "1:a"]
+
+    # Encode (shob mode ei common)
+    cmd += [
+        "-c:v", "libx264", "-preset", "veryfast",
+        "-b:v", preset["vbitrate"], "-maxrate", preset["maxrate"], "-bufsize", preset["bufsize"],
+        "-pix_fmt", "yuv420p", "-g", "60",
+    ]
+    if has_mic:
+        cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "44100"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-f", "flv", rtmp_url]
+    return cmd
+
+
+def run_selftest():
+    """GUI chara basic check. ffmpeg na thakle o PASS (shudhu warning) - command banano tai ashol check."""
+    ff = find_ffmpeg()
+    print("ffmpeg:", ff or "NOT FOUND (warning only - Linux VM e na thaka normal, Windows EXE te bundle thakbe)")
+    test_url = RTMP_DEFAULT + "/TESTKEY"
+
+    cmd_cam = build_command(MODE_CAMERA, "Test Camera", "Test Mic", test_url, "720p (4500 kbps)", 30)
+    print("camera command:", " ".join(cmd_cam))
+    joined = " ".join(cmd_cam)
+    assert "dshow" in joined, "camera mode e dshow missing"
+    assert 'video="Test Camera"' in joined and 'audio="Test Mic"' in joined, "camera/mic input wrong"
+    assert "flv" in cmd_cam and cmd_cam[-1] == test_url and cmd_cam[-1].endswith("/TESTKEY"), "camera rtmp/flv wrong"
+
+    cmd_cam_nomic = build_command(MODE_CAMERA, "Test Camera", "", test_url, "720p (4500 kbps)", 30)
+    assert "audio=" not in " ".join(cmd_cam_nomic), "mic faka hole audio= thaka uchit na"
+
+    cmd_scr = build_command(MODE_SCREEN, "", "Test Mic", test_url, "1080p (6000 kbps)", 30)
+    print("screen command:", " ".join(cmd_scr))
+    joined = " ".join(cmd_scr)
+    assert "gdigrab" in joined and "desktop" in cmd_scr, "screen mode e gdigrab/desktop missing"
+    assert "dshow" in joined, "screen mode e mic er dshow missing"
+    assert "6000k" in cmd_scr, "1080p bitrate wrong"
+    assert "flv" in cmd_scr and cmd_scr[-1].endswith("/TESTKEY"), "screen rtmp/flv wrong"
+
+    cmd_both = build_command(MODE_SCREEN_CAMERA, "Test Camera", "Test Mic", test_url, "480p (2500 kbps)", 30)
+    print("screen+camera command:", " ".join(cmd_both))
+    joined = " ".join(cmd_both)
+    assert "gdigrab" in joined and "dshow" in joined, "screen+camera mode e gdigrab/dshow missing"
+    assert "overlay=W-w-16:H-h-16" in joined, "overlay filter missing"
+    assert "scale=320:-1" in joined, "camera overlay scale missing"
+    assert "[v]" in cmd_both, "overlay output map [v] missing"
+    assert "2:a" in cmd_both, "mic audio map (input 2) missing"
+    assert "2500k" in cmd_both, "480p bitrate wrong"
+    assert "flv" in cmd_both and cmd_both[-1].endswith("/TESTKEY"), "screen+camera rtmp/flv wrong"
+
+    # Device parser check (sample output diye - ashol device lagbe na)
+    sample = '[dshow @ 0000]  "Integrated Camera" (video)\n[dshow @ 0000]  "Microphone (USB)" (audio)\n'
+    vids, auds = parse_devices(sample)
+    assert vids == ["Integrated Camera"] and auds == ["Microphone (USB)"], f"parse_devices wrong: {vids} {auds}"
+    assert parse_devices("") == ([], []), "parse_devices empty output e crash/ vul result"
+
+    print("SELFTEST: PASS")
+    return 0
+
+
+# ---------------- GUI ----------------
+def main_gui():
+    import tkinter as tk
+    from tkinter import messagebox, scrolledtext, ttk
+
+    class App(tk.Tk):
+        def __init__(self):
+            super().__init__()
+            self.title("RB RAKIB STREAMER")
+            self.geometry("700x620")
+            self.minsize(640, 560)
+            self.proc = None
+            self.streaming = False
+            self.start_time = None
+
+            self.mode_var = tk.StringVar(value=MODE_CAMERA)
+            self.camera_var = tk.StringVar()
+            self.mic_var = tk.StringVar()
+            self.key_var = tk.StringVar()
+            self.preset_var = tk.StringVar(value="720p (4500 kbps)")
+            self.rtmp_var = tk.StringVar(value=RTMP_DEFAULT)
+            self.fps_var = tk.StringVar(value="30")
+            self.status_var = tk.StringVar(value="Status: Stopped")
+            self.time_var = tk.StringVar(value="Elapsed: 00:00:00")
+
+            self._build_ui()
+            self._tick()
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        def _build_ui(self):
+            pad = {"padx": 10, "pady": 5}
+            frm = tk.Frame(self)
+            frm.pack(fill="both", expand=True, padx=8, pady=8)
+
+            tk.Label(frm, text="Source Mode:", font=("", 10, "bold")).grid(row=0, column=0, sticky="w", **pad)
+            modes = tk.Frame(frm)
+            modes.grid(row=0, column=1, columnspan=2, sticky="w", **pad)
+            tk.Radiobutton(modes, text="1) Camera", variable=self.mode_var, value=MODE_CAMERA).pack(side="left")
+            tk.Radiobutton(modes, text="2) Screen", variable=self.mode_var, value=MODE_SCREEN).pack(side="left")
+            tk.Radiobutton(modes, text="3) Screen + Camera", variable=self.mode_var, value=MODE_SCREEN_CAMERA).pack(side="left")
+
+            tk.Label(frm, text="Camera:").grid(row=1, column=0, sticky="w", **pad)
+            self.camera_combo = ttk.Combobox(frm, textvariable=self.camera_var, width=50)
+            self.camera_combo.grid(row=1, column=1, sticky="we", **pad)
+            tk.Button(frm, text="Refresh Devices", command=self._refresh_devices).grid(row=1, column=2, **pad)
+
+            tk.Label(frm, text="Microphone:").grid(row=2, column=0, sticky="w", **pad)
+            self.mic_combo = ttk.Combobox(frm, textvariable=self.mic_var, width=50)
+            self.mic_combo.grid(row=2, column=1, sticky="we", **pad)
+            tk.Button(frm, text="Check ffmpeg", command=self._check_ffmpeg).grid(row=2, column=2, **pad)
+
+            tk.Label(frm, text="Facebook Stream Key:").grid(row=3, column=0, sticky="w", **pad)
+            self.key_entry = tk.Entry(frm, textvariable=self.key_var, width=52, show="*")
+            self.key_entry.grid(row=3, column=1, sticky="we", **pad)
+            self.show_btn = tk.Button(frm, text="Show", command=self._toggle_key)
+            self.show_btn.grid(row=3, column=2, **pad)
+
+            tk.Label(frm, text="Quality:").grid(row=4, column=0, sticky="w", **pad)
+            tk.OptionMenu(frm, self.preset_var, *PRESETS.keys()).grid(row=4, column=1, sticky="w", **pad)
+
+            tk.Label(frm, text="Screen FPS:").grid(row=5, column=0, sticky="w", **pad)
+            tk.Entry(frm, textvariable=self.fps_var, width=8).grid(row=5, column=1, sticky="w", **pad)
+
+            tk.Label(frm, text="RTMPS Server:").grid(row=6, column=0, sticky="w", **pad)
+            tk.Entry(frm, textvariable=self.rtmp_var, width=52).grid(row=6, column=1, sticky="we", **pad)
+
+            btns = tk.Frame(frm)
+            btns.grid(row=7, column=0, columnspan=3, **pad)
+            self.start_btn = tk.Button(btns, text="▶  Start Direct Live", bg="#c0392b", fg="white",
+                                       font=("", 11, "bold"), width=20, command=self._start)
+            self.start_btn.pack(side="left", padx=5)
+            self.stop_btn = tk.Button(btns, text="■  Stop", width=14, state="disabled", command=self._stop_manual)
+            self.stop_btn.pack(side="left", padx=5)
+
+            tk.Label(frm, textvariable=self.status_var, font=("", 10, "bold")).grid(row=8, column=0, columnspan=2, sticky="w", **pad)
+            tk.Label(frm, textvariable=self.time_var).grid(row=8, column=2, sticky="e", **pad)
+
+            tk.Label(frm, text="Log:").grid(row=9, column=0, sticky="w", **pad)
+            self.log = scrolledtext.ScrolledText(frm, height=14, state="disabled", font=("Consolas", 8))
+            self.log.grid(row=10, column=0, columnspan=3, sticky="nsew", **pad)
+            frm.rowconfigure(10, weight=1)
+            frm.columnconfigure(1, weight=1)
+
+            self._log_line("Ready. Age Facebook > Live video > Go Live (Live Producer) e giye stream key nao, ekhane boshao.")
+            self._log_line("Refresh Devices chap diye camera/mic select koro, tarpor mode bechhe Start Direct Live chap dao.")
+            self._log_line("Note: Screen + Camera mode e camera chhoto kore bottom-right corner e dekhabe (320 wide).")
+
+        # ---------- helpers ----------
+        def _toggle_key(self):
+            if self.key_entry.cget("show") == "*":
+                self.key_entry.config(show="")
+                self.show_btn.config(text="Hide")
+            else:
+                self.key_entry.config(show="*")
+                self.show_btn.config(text="Show")
+
+        def _check_ffmpeg(self):
+            ff = find_ffmpeg()
+            if ff:
+                messagebox.showinfo("ffmpeg", f"ffmpeg pawa geche:\n{ff}")
+            else:
+                messagebox.showerror("ffmpeg", "ffmpeg pawa jay ni!\nEXE build e ffmpeg bundle thake - shei EXE use koro.")
+
+        def _refresh_devices(self):
+            if not find_ffmpeg():
+                self._check_ffmpeg()
+                return
+            self._log_line("Device khujchi... (ffmpeg -list_devices)")
+            vids, auds = list_devices()
+            if vids:
+                self.camera_combo["values"] = vids
+                if self.camera_var.get() not in vids:
+                    self.camera_var.set(vids[0])
+            if auds:
+                self.mic_combo["values"] = auds
+                if self.mic_var.get() not in auds:
+                    self.mic_var.set(auds[0])
+            if vids or auds:
+                self._log_line(f"Device pawa geche - Camera: {len(vids)} ta, Mic/Audio: {len(auds)} ta.")
+            else:
+                self._log_line("Kono device list pawa jay ni. Camera/mic er name haate likhe o deya jabe (dropdown editable).")
+
+        def _log_line(self, text):
+            self.log.config(state="normal")
+            self.log.insert("end", str(text).rstrip() + "\n")
+            self.log.see("end")
+            self.log.config(state="disabled")
+
+        # ---------- streaming ----------
+        def _start(self):
+            mode = self.mode_var.get()
+            key = self.key_var.get().strip()
+            if not key:
+                messagebox.showerror("Error", "Facebook stream key boshao.")
+                return
+            if mode in (MODE_CAMERA, MODE_SCREEN_CAMERA) and not self.camera_var.get().strip():
+                messagebox.showerror("Error", "Age Refresh Devices diye camera select koro, ba camera er name likho.")
+                return
+            if not find_ffmpeg():
+                self._check_ffmpeg()
+                return
+            try:
+                fps = int(float(self.fps_var.get().strip() or "30"))
+            except Exception:
+                messagebox.showerror("Error", "Screen FPS thik kore number boshao (jemon 30).")
+                return
+            self.fps_var.set(str(fps))
+            self.streaming = True
+            self.start_time = time.time()
+            self.start_btn.config(state="disabled")
+            self.stop_btn.config(state="normal")
+            self.status_var.set("Status: LIVE (direct)")
+            self._launch_ffmpeg()
+
+        def _launch_ffmpeg(self):
+            rtmp_full = self.rtmp_var.get().strip().rstrip("/") + "/" + self.key_var.get().strip()
+            try:
+                fps = int(float(self.fps_var.get().strip() or "30"))
+            except Exception:
+                fps = 30
+            cmd = build_command(self.mode_var.get(), self.camera_var.get().strip(),
+                                self.mic_var.get().strip(), rtmp_full, self.preset_var.get(), fps)
+            safe_cmd = cmd[:-1] + ["<RTMP_URL_HIDDEN>"]
+            self._log_line("Starting: " + " ".join(safe_cmd))
+            try:
+                self.proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            except Exception as e:
+                self._log_line(f"ffmpeg start fail: {e}")
+                self._stopped_ui()
+                return
+            threading.Thread(target=self._read_output, daemon=True).start()
+
+        def _read_output(self):
+            try:
+                for line in self.proc.stdout:
+                    self.after(0, self._log_line, line)
+            except Exception:
+                pass
+            code = self.proc.wait() if self.proc else None
+            self.after(0, self._on_ffmpeg_exit, code)
+
+        def _on_ffmpeg_exit(self, code):
+            if not self.streaming:
+                return
+            self._log_line(f"ffmpeg bondho hoye geche (code {code}). Direct live e auto-restart nai - dorkar hole abar Start chap dao.")
+            self._stopped_ui()
+
+        def _stop_manual(self):
+            self.streaming = False
+            if self.proc and self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+            self._stopped_ui()
+            self._log_line("Stream bondho kora hoyeche.")
+
+        def _stopped_ui(self):
+            self.streaming = False
+            self.start_btn.config(state="normal")
+            self.stop_btn.config(state="disabled")
+            self.status_var.set("Status: Stopped")
+
+        def _tick(self):
+            if self.streaming and self.start_time:
+                s = int(time.time() - self.start_time)
+                self.time_var.set(f"Elapsed: {s//3600:02d}:{(s%3600)//60:02d}:{s%60:02d}")
+            self.after(1000, self._tick)
+
+        def _on_close(self):
+            if self.proc and self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+            self.destroy()
+
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(run_selftest())
+    main_gui()
