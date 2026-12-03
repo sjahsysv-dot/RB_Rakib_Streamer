@@ -17,9 +17,10 @@ import webbrowser
 RTMP_DEFAULT = "rtmps://live-api-s.facebook.com:443/rtmp"
 
 PRESETS = {
-    "1080p (6000 kbps)": {"scale": "1920:1080", "vbitrate": "6000k", "maxrate": "6000k", "bufsize": "12000k"},
-    "720p (4500 kbps)": {"scale": "1280:720", "vbitrate": "4500k", "maxrate": "4500k", "bufsize": "9000k"},
-    "480p (2500 kbps)": {"scale": "854:480", "vbitrate": "2500k", "maxrate": "2500k", "bufsize": "5000k"},
+    # Low-latency (v3 "Super Fast"): bufsize = bitrate (1x VBV) - age 2x chilo
+    "1080p (6000 kbps)": {"scale": "1920:1080", "vbitrate": "6000k", "maxrate": "6000k", "bufsize": "6000k"},
+    "720p (4500 kbps)": {"scale": "1280:720", "vbitrate": "4500k", "maxrate": "4500k", "bufsize": "4500k"},
+    "480p (2500 kbps)": {"scale": "854:480", "vbitrate": "2500k", "maxrate": "2500k", "bufsize": "2500k"},
 }
 
 # GUI radio button er value -> internal mode name
@@ -163,7 +164,8 @@ def build_command(mode, camera, mic, rtmp_url, preset_name, fps=30):
 
     scale_pad = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
 
-    cmd = [find_ffmpeg() or "ffmpeg"]
+    # Low-latency global flags (v3): input buffering nai, low delay mode
+    cmd = [find_ffmpeg() or "ffmpeg", "-fflags", "nobuffer", "-flags", "low_delay"]
     # Mic na thakle silent audio input (lavfi anullsrc) - jate output e shob somoy audio track thake
     silent_audio = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     wasapi_audio = ["-f", "wasapi", "-loopback", "1", "-i", "default"]
@@ -211,13 +213,15 @@ def build_command(mode, camera, mic, rtmp_url, preset_name, fps=30):
         cmd += ["-map", "1:a"]
 
     # Encode (shob mode ei common) - audio track shob somoy thake (mic ba silent)
+    # Low-latency (v3 "Super Fast"): ultrafast + zerolatency, keyframe proti 1s (g=30 @30fps),
+    # VBV bufsize = bitrate (preset e set kora), packet flush sathe sathe, muxer delay nai
     cmd += [
-        "-c:v", "libx264", "-preset", "veryfast",
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
         "-b:v", preset["vbitrate"], "-maxrate", preset["maxrate"], "-bufsize", preset["bufsize"],
-        "-pix_fmt", "yuv420p", "-g", "60",
+        "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
         "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
     ]
-    cmd += ["-f", "flv", rtmp_url]
+    cmd += ["-flush_packets", "1", "-max_delay", "0", "-f", "flv", rtmp_url]
     return cmd
 
 
@@ -254,6 +258,18 @@ def run_selftest():
     assert "6000k" in cmd_scr, "1080p bitrate wrong"
     assert "flv" in cmd_scr and cmd_scr[-1].endswith("/TESTKEY"), "screen rtmp/flv wrong"
     assert "anullsrc" not in joined, "mic thakle screen mode e anullsrc thaka uchit na"
+
+    # v3 "Super Fast" low-latency check (screen mode, 1080p preset)
+    assert "ultrafast" in cmd_scr, "v3: x264 preset ultrafast missing"
+    assert "zerolatency" in cmd_scr, "v3: tune zerolatency missing"
+    assert "nobuffer" in cmd_scr, "v3: fflags nobuffer missing"
+    assert "low_delay" in cmd_scr, "v3: flags low_delay missing"
+    assert "-flush_packets" in cmd_scr and "flush_packets" in " ".join(cmd_scr), "v3: flush_packets missing"
+    assert cmd_scr[cmd_scr.index("-g") + 1] == "30", "v3: keyframe interval -g 30 na"
+    assert cmd_scr[cmd_scr.index("-keyint_min") + 1] == "30", "v3: keyint_min 30 na"
+    assert cmd_scr[cmd_scr.index("-bufsize") + 1] == cmd_scr[cmd_scr.index("-b:v") + 1] == "6000k", \
+        "v3: bufsize bitrate er soman (1x VBV) na"
+    assert "veryfast" not in cmd_scr, "v3: purano veryfast preset roye geche"
 
     cmd_scr_nomic = build_command(MODE_SCREEN, "", "", test_url, "720p (4500 kbps)", 30)
     print("screen (no mic) command:", " ".join(cmd_scr_nomic))
@@ -348,8 +364,8 @@ def main_gui():
         def __init__(self):
             super().__init__()
             self.title("RB RAKIB STREAMER")
-            self.geometry("700x620")
-            self.minsize(640, 560)
+            self.geometry("700x650")
+            self.minsize(640, 590)
             self.proc = None
             self.streaming = False
             self.start_time = None
@@ -427,6 +443,9 @@ def main_gui():
             tk.Label(frm, text="Log:").grid(row=10, column=0, sticky="w", **pad)
             self.log = scrolledtext.ScrolledText(frm, height=14, state="disabled", font=("Consolas", 8))
             self.log.grid(row=11, column=0, columnspan=3, sticky="nsew", **pad)
+            tk.Label(frm, text="Derite dekhale: Live Producer > Settings > Stream latency 'Low' select koro. "
+                               "RTMP live e 5-10 second delay savabik, browser-er direct live er moto instant hoy na.",
+                     font=("", 8), fg="gray", wraplength=640, justify="left").grid(row=12, column=0, columnspan=3, sticky="w", padx=10, pady=2)
             frm.rowconfigure(11, weight=1)
             frm.columnconfigure(1, weight=1)
 
